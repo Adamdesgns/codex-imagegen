@@ -654,7 +654,7 @@ const AUTH_PATTERN =
 // Finding and saving the image
 // ---------------------------------------------------------------------------
 
-function newestImageIn(dir) {
+function newestImageIn(dir, startedAt) {
   let names;
   try {
     names = fs.readdirSync(dir);
@@ -665,18 +665,32 @@ function newestImageIn(dir) {
   for (const name of names) {
     if (!IMAGE_EXTS.has(path.extname(name).toLowerCase())) continue;
     const file = path.join(dir, name);
-    let st;
+    let fd;
     try {
-      st = fs.statSync(file);
+      const st = fs.lstatSync(file);
+      // Allow two seconds for filesystem timestamp precision. Reject links and
+      // paths whose parent directories currently resolve somewhere else.
+      if (!st.isFile() || st.size === 0 || st.mtimeMs < startedAt - 2000) continue;
+      if (best && (st.mtimeMs < best.mtimeMs || (st.mtimeMs === best.mtimeMs && name <= path.basename(best.file)))) continue;
+      if (fs.realpathSync.native(file) !== file) continue;
+      fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size || opened.mtimeMs !== st.mtimeMs) continue;
+      const data = fs.readFileSync(fd);
+      const after = fs.fstatSync(fd);
+      if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || data.length !== opened.size) continue;
+      const size = imageSize(data);
+      if (!size || size.width <= 0 || size.height <= 0) continue;
+      // Keep the exact validated bytes: saving must not reopen a changed path.
+      best = { file, data, size, mtimeMs: st.mtimeMs };
     } catch {
-      continue;
-    }
-    if (!st.isFile() || st.size === 0) continue;
-    if (!best || st.mtimeMs > best.mtimeMs || (st.mtimeMs === best.mtimeMs && name > path.basename(best.file))) {
-      best = { file, mtimeMs: st.mtimeMs };
+      // An unreadable, replaced, or malformed file is not a generated image.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
-  return best ? best.file : null;
+  if (!best) return null;
+  return { file: best.file, data: best.data, size: best.size, via: 'thread folder' };
 }
 
 /** Image file paths that appear in a piece of text (Windows and POSIX styles). */
@@ -699,27 +713,21 @@ export function extractImagePaths(text) {
 }
 
 /**
- * Trust the file on disk, not the message: first the newest image in
- * <CODEX_HOME>/generated_images/<thread_id>/, then a path named in the final
- * message (only if that file was written during this run).
+ * Only trust fresh, regular images in the current thread's generated-image
+ * directory. Model-generated text must never authorize reads of arbitrary paths.
  */
-export function findGeneratedImage({ codexHome, threadId, lastMessage, startedAt }) {
-  if (threadId && /^[\w.-]+$/.test(threadId) && threadId !== '.' && threadId !== '..') {
-    const file = newestImageIn(path.join(codexHome, 'generated_images', threadId));
-    if (file) return { file, via: 'thread folder' };
+export function findGeneratedImage({ codexHome, threadId, startedAt }) {
+  if (typeof threadId !== 'string' || !/^[\w-]+$/.test(threadId) || !Number.isFinite(startedAt)) return null;
+  try {
+    // CODEX_HOME itself may be a user-configured link. Resolve it once, then
+    // require the generated-image store and thread directory to be real folders.
+    const root = path.join(fs.realpathSync.native(codexHome), 'generated_images');
+    const dir = path.join(root, threadId);
+    if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) return null;
+    return newestImageIn(dir, startedAt);
+  } catch {
+    return null;
   }
-  for (const candidate of extractImagePaths(lastMessage || '')) {
-    if (!IMAGE_EXTS.has(path.extname(candidate).toLowerCase())) continue;
-    try {
-      const st = fs.statSync(candidate);
-      if (st.isFile() && st.size > 0 && st.mtimeMs >= startedAt - 2000) {
-        return { file: candidate, via: 'path in message' };
-      }
-    } catch {
-      /* try the next one */
-    }
-  }
-  return null;
 }
 
 /** 'png' | 'jpeg' | 'webp' | null, from the file's first bytes. */
@@ -735,7 +743,7 @@ export function imageSize(buf) {
   const type = sniffImageType(buf);
   try {
     if (type === 'png') {
-      if (buf.length < 24) return null;
+      if (buf.length < 33 || buf.readUInt32BE(8) !== 13 || buf.toString('latin1', 12, 16) !== 'IHDR') return null;
       return { type, width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
     }
     if (type === 'jpeg') {
@@ -756,24 +764,31 @@ export function imageSize(buf) {
         }
         if (marker === 0xd9 || marker === 0xda) return null;
         const len = buf.readUInt16BE(i + 2);
+        if (len < 2 || i + 2 + len > buf.length) return null;
         const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-        if (isSof) return { type, height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+        if (isSof) return len >= 8 ? { type, height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) } : null;
         i += 2 + len;
       }
       return null;
     }
     if (type === 'webp') {
+      if (buf.length < 20 || buf.readUInt32LE(4) + 8 > buf.length) return null;
+      const chunkSize = buf.readUInt32LE(16);
+      if (chunkSize > buf.length - 20) return null;
       const fourcc = buf.toString('latin1', 12, 16);
       if (fourcc === 'VP8X') {
+        if (chunkSize < 10) return null;
         const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
         const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
         return { type, width, height };
       }
       if (fourcc === 'VP8L') {
+        if (chunkSize < 5 || buf[20] !== 0x2f) return null;
         const bits = buf.readUInt32LE(21);
         return { type, width: 1 + (bits & 0x3fff), height: 1 + ((bits >>> 14) & 0x3fff) };
       }
       if (fourcc === 'VP8 ') {
+        if (chunkSize < 10 || buf.toString('hex', 23, 26) !== '9d012a') return null;
         return { type, width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
       }
     }
@@ -806,7 +821,7 @@ export function chooseDestination(outPath, sourceFile, buf) {
   return outPath + real;
 }
 
-/** Copy src to dest without ever overwriting: name.png, name-2.png, name-3.png ... */
+/** Save source bytes (or a source file) without overwriting: name.png, name-2.png ... */
 export function copyWithoutOverwrite(src, dest) {
   const dir = path.dirname(dest);
   const ext = path.extname(dest);
@@ -815,7 +830,8 @@ export function copyWithoutOverwrite(src, dest) {
   for (let n = 1; n < 100000; n++) {
     const candidate = n === 1 ? dest : path.join(dir, `${stem}-${n}${ext}`);
     try {
-      fs.copyFileSync(src, candidate, fs.constants.COPYFILE_EXCL);
+      if (Buffer.isBuffer(src)) fs.writeFileSync(candidate, src, { flag: 'wx' });
+      else fs.copyFileSync(src, candidate, fs.constants.COPYFILE_EXCL);
       return candidate;
     } catch (err) {
       if (err && err.code === 'EEXIST') continue;
@@ -1030,24 +1046,24 @@ export async function generate(opts, env = process.env) {
       );
     }
 
-    const image = findGeneratedImage({ codexHome, threadId: parsed.threadId, lastMessage, startedAt });
+    const image = findGeneratedImage({ codexHome, threadId: parsed.threadId, startedAt });
     if (!image) {
       throw new CliError(
         EXIT.NO_IMAGE,
-        `Codex finished but no image was produced. Codex said: ${lastMessage || '(no message)'}`,
-        'Codex may have refused the prompt (for example under a content policy): read its message, change one thing in the prompt, and try again rather than retrying unchanged. ' +
+        `Codex finished but no valid image was produced in the current thread's generated_images folder. Codex said: ${lastMessage || '(no message)'}`,
+        'If Codex says it saved an image, inspect the current thread folder: stale, linked, or malformed files are rejected, and message paths are never copied. Do not automatically generate again. ' +
+          'For a content policy refusal, read its message and change one thing in the prompt before retrying. ' +
           'If it says it cannot generate images, changing the prompt will not help: update Codex (npm install -g @openai/codex) and check that your ChatGPT plan includes Codex image generation.',
       );
     }
 
     // The image exists now. From here on, a failure must never hide where it is.
-    let buf;
+    const buf = image.data;
     let dest;
     let saved;
     try {
-      buf = fs.readFileSync(image.file);
       dest = chooseDestination(out, image.file, buf);
-      saved = copyWithoutOverwrite(image.file, dest);
+      saved = copyWithoutOverwrite(buf, dest);
     } catch (err) {
       throw new CliError(
         EXIT.ARGS,
@@ -1056,8 +1072,7 @@ export async function generate(opts, env = process.env) {
         { source: image.file },
       );
     }
-    const size = imageSize(buf);
-    if (!size) info('could not read the image size from the file header');
+    const size = image.size;
     const seconds = Number(((Date.now() - startedAt) / 1000).toFixed(1));
     if (path.resolve(saved) !== dest) info(`${path.basename(dest)} already existed, saved as ${path.basename(saved)}`);
 

@@ -129,7 +129,7 @@ test('extractImagePaths: Windows and POSIX paths, with spaces and quoting', () =
   assert.deepEqual(extractImagePaths('no path here'), []);
 });
 
-test('findGeneratedImage: newest file in the thread folder wins; message path is the fallback', () => {
+test('findGeneratedImage: newest file in the thread folder wins; message paths are ignored', () => {
   const home = tempDir();
   const dir = path.join(home, 'generated_images', 'thread-1');
   fs.mkdirSync(dir, { recursive: true });
@@ -150,7 +150,7 @@ test('findGeneratedImage: newest file in the thread folder wins; message path is
   fs.mkdirSync(path.dirname(elsewhere), { recursive: true });
   fs.writeFileSync(elsewhere, makePng(2, 2));
   const viaMessage = findGeneratedImage({ codexHome: home, threadId: 'nope', lastMessage: `Saved: ${elsewhere}`, startedAt: Date.now() - 1000 });
-  assert.equal(viaMessage.file, elsewhere);
+  assert.equal(viaMessage, null);
   // a file that was already there before this run started is not claimed
   assert.equal(findGeneratedImage({ codexHome: home, threadId: 'nope', lastMessage: elsewhere, startedAt: Date.now() + 60000 }), null);
 });

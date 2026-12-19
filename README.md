@@ -89,7 +89,7 @@ On success the script prints one line of JSON on stdout (progress goes to stderr
 | 1 | Bad arguments: a reference image that does not exist, a prompt file that is not UTF-8, an `--out` or `--log` path that cannot be written. If the failure has a `source` field, Codex DID make the image and it is safe at that path; copy it, do not run again. |
 | 2 | Codex not found. |
 | 3 | Codex failed, or you are not signed in. |
-| 4 | Codex finished but produced no image (it may have refused the prompt). |
+| 4 | No valid fresh image was found in the current thread's output folder (including refusals, stale files, invalid headers, and linked paths). |
 | 5 | Timed out; Codex was stopped. |
 
 Failures print `{"ok":false,"code":N,"error":"...","hint":"..."}`. If the image was saved but the `--log` file could not be written, the run still succeeds and the JSON has an extra `log_error` field. An error starting `Unexpected error` is a bug in this script, not a sign-in problem.
@@ -118,8 +118,10 @@ My image: <describe it here>
 1. Finds Codex: `--codex`, then `CODEX_BIN`, then `codex` on PATH (`codex.exe`, or the npm `codex.cmd` shim, on Windows), then the Windows Store app (`Get-AppxPackage OpenAI.Codex`), then `/Applications/Codex.app` on macOS.
 2. Wraps your prompt in a short task: use the built-in image tool exactly once, run no shell commands, edit no files, reply with the saved path.
 3. Runs `codex exec --skip-git-repo-check --ignore-user-config --ephemeral --json -s read-only -c features.shell_tool=false ... -C <fresh temp dir> -o <file>` with the task on stdin. No shell is involved on this side, and the temp dir is deleted afterwards. `-s read-only` only stops commands from writing; a command could still read any file you can. So the script also turns off Codex's command tool and its computer-use, browser, apps, plugins and multi-agent features (`-c features.NAME=false`). The prompt's "run no shell commands" is a second line of defence, not the only one. (Codex drives its image tool through a small `exec` tool that runs JavaScript in an isolated sandbox with no file system, network or shell of its own. That one stays on, because the image is made through it.) Reference images are copied into the temp dir and attached as `--image=FILE`.
-4. Reads Codex's JSONL events for the thread id. Codex's image tool writes the picture to `<CODEX_HOME>/generated_images/<thread id>/` (`CODEX_HOME` defaults to `~/.codex`). The script trusts that file on disk, not the chat message, and falls back to a path in the final message only if the file was written during this run.
-5. Copies the file to `--out`, reads the real width and height from its header (PNG, JPEG, WebP), and appends to the log if asked.
+4. Reads Codex's JSONL events for the thread id. Codex's image tool writes the picture to `<CODEX_HOME>/generated_images/<thread id>/` (`CODEX_HOME` defaults to `~/.codex`). Only regular files in that thread's directory are considered. The generated-image store, thread directory, and source file must not be symbolic links or junctions. Files must be fresh for this run (with two seconds of tolerance for filesystem timestamps) and have a supported PNG, JPEG, or WebP header with positive dimensions. The newest valid image wins. Paths in Codex's final message are never used to read files.
+5. Saves the exact bytes that passed validation to `--out`, without overwriting existing files, reports the dimensions from those bytes, and appends to the log if asked. Replacing the source after validation cannot change the saved image.
+
+Output validation checks image headers, not complete decoding. It prevents model-generated paths from authorizing arbitrary local reads; it does not isolate the wrapper from another process that can modify its files or the generated-image store. The installed Codex executable must still be trusted.
 
 ## Privacy
 
@@ -133,7 +135,7 @@ My image: <describe it here>
 
 - **Exit 2, Codex not found.** Run `--doctor`. Install Codex (see Prerequisites), or pass `--codex /full/path/to/codex` or set `CODEX_BIN`. A `codex.cmd` on PATH that the script cannot trace (npm, pnpm and Yarn shims are understood) is skipped in favour of the Store app or Codex.app; if nothing else is found, point `--codex` at `codex.exe` or at `node_modules/@openai/codex/bin/codex.js`.
 - **Exit 3, not signed in.** Run the sign-in command the `hint` gives you in your own terminal (it opens a browser), then `--doctor`. With the Codex desktop app there is no `codex` on PATH, so the hint (and `--doctor`) show the full path to run followed by `login`; signing in inside the app works too. A usage or rate limit message means wait and try again later.
-- **Exit 4, no image.** Read the `error` field: it is Codex's own final message, often a content policy refusal. Change one thing in the prompt and try again; retrying the same prompt rarely helps. If Codex says it cannot generate images, the prompt is not the problem: update Codex (`npm install -g @openai/codex`) and check that your ChatGPT plan includes Codex image generation.
+- **Exit 4, no valid image.** Read the `error` field, which includes Codex's final message. For a refusal, change the prompt before trying again. If Codex says it cannot generate images, update Codex (`npm install -g @openai/codex`) and check that your ChatGPT plan includes Codex image generation. If Codex claims it saved an image, check the current thread's `generated_images` folder for a fresh, regular PNG, JPEG, or WebP with a valid header. The script rejects linked paths and never copies a path from the final message. If a Codex update changes the output location, update the script rather than relaxing that restriction. Do not automatically generate again: the image may already exist.
 - **Exit 5, timeout.** Try again, or raise `--timeout-sec`.
 - **Exit 1 with a `source` field.** The image was made but could not be copied to `--out`. Copy it from `source` yourself; do not run again, that spends another generation.
 - **A reference image seems ignored.** Codex silently drops an `--image` file it cannot open, so the script checks every path first and exits 1 if one is missing. Codex also splits an `--image` value on commas, which is why the script attaches copies named `ref-1.png`, `ref-2.png`.
@@ -152,7 +154,7 @@ My image: <describe it here>
 npm test        # same as: node --test
 ```
 
-The tests use a stub Codex (`test/stub-codex.mjs`) that mimics Codex's JSONL events and writes a real PNG into a fake `CODEX_HOME`. They never call the real Codex or your account. The stub can also hang (with a child process, to prove the whole tree is killed), split a multi-byte character across two writes, and break the `--out` or `--log` path after it has made the image.
+The tests use a stub Codex (`test/stub-codex.mjs`) that mimics Codex's JSONL events and writes a real PNG into a fake `CODEX_HOME`. They never call the real Codex or your account. The stub can also hang (with a child process, to prove the whole tree is killed), split a multi-byte character across two writes, and break the `--out` or `--log` path after it has made the image. Security regressions cover unrelated message paths, stale or malformed images, symbolic links and directory junctions, supported image headers, and source replacement between validation and saving.
 
 ```
 .claude-plugin/plugin.json        plugin manifest
