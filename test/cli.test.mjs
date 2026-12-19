@@ -120,11 +120,13 @@ test('tolerates a BOM, non-JSON lines and a retry notice from Codex', () => {
   assert.equal(retry.status, 0, retry.stderr);
 });
 
-test('falls back to a path named in the final message when there is no thread folder', () => {
+test('rejects a path named in the final message when there is no thread folder', () => {
   const { out } = setup();
   const r = runCli(['--prompt', 'x', '--out', out], { env: { STUB_MODE: 'msgpath' } });
-  assert.equal(r.status, 0, r.stderr);
-  assert.ok(r.json.source.includes('elsewhere'));
+  assert.equal(r.status, 4, r.stderr);
+  assert.equal(r.json.ok, false);
+  assert.equal(fs.existsSync(out), false);
+  assert.equal(r.record.length, 1, 'a rejected output does not trigger another generation');
 });
 
 test('exit 1: no arguments, missing prompt, missing --out, unknown flag, missing reference file', () => {

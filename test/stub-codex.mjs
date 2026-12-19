@@ -6,7 +6,7 @@
 // PNG to <CODEX_HOME>/generated_images/<thread_id>/ like Codex does.
 //
 // Behaviour is chosen with env vars:
-//   STUB_MODE    ok (default) | bom | retry | msgpath | refuse | auth | hang | crash | split
+//   STUB_MODE    ok (default) | bom | retry | msgpath | malformed | stale | refuse | auth | hang | crash | split
 //   STUB_SIZE    WxH of the image it "generates" (default 48x32)
 //   STUB_FORMAT  png (default) | jpg
 //   STUB_THREAD  fixed thread id
@@ -139,6 +139,18 @@ switch (mode) {
   case 'msgpath': {
     const file = writeImage(path.join(home, 'elsewhere'));
     say(`Saved to \`${file}\``);
+    emit({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } });
+    break;
+  }
+  case 'malformed':
+  case 'stale': {
+    const file = writeImage(path.join(home, 'generated_images', threadId));
+    if (mode === 'malformed') fs.writeFileSync(file, 'Synthetic private text, not image bytes');
+    else {
+      const old = new Date(Date.now() - 60000);
+      fs.utimesSync(file, old, old);
+    }
+    say(file);
     emit({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } });
     break;
   }
